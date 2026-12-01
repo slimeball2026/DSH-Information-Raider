@@ -6,7 +6,7 @@
 - https://github.com/PaddlePaddle/PaddleOCR
 ## 基本信息
 
-信息掠夺者是 DeepSeek Harness（DSH）的聚合型 Host 插件。它把dsh-video-story，dsh-bili-watch和PP-OCR-v6聚合在一个插件内，使AGENT能够把视频教程、录屏、字幕、截图和配套资料整理成可跟做的操作指南、学习笔记、查阅文档或选型材料。你可以告诉它读者是谁、要完成什么，以及哪些步骤需要截图或时间码。
+信息掠夺者是 DeepSeek Harness（DSH）的聚合型 Host 插件。它把dsh-video-storyboard，dsh-bili-watch和PP-OCR-v6聚合在一个插件内，使AGENT能够把视频教程、录屏、字幕、截图和配套资料整理成可跟做的操作指南、学习笔记、查阅文档或选型材料。你可以告诉它读者是谁、要完成什么，以及哪些步骤需要截图或时间码。
 
 ## 安装
 

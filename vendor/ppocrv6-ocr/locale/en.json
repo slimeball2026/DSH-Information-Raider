@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PP-OCRv6 local OCR",
+    "description": "Adds ocr_image and ocr_video_subtitles tools that extract text from images and burned-in video subtitles with the local PP-OCRv6 ONNX models (detection + recognition), fully offline. Models come from DSH_PPOCRV6_MODELS, the plugin's models.path, or the ShareX install; batch and det-limit sweeps are available through ocr_batch.py (see ENTRYPOINT.md).",
+    "detail": "docs/DETAIL.md"
+  }
+}

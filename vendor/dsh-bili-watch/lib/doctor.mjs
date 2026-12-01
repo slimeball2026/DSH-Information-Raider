@@ -1,0 +1,296 @@
+/**
+ * C222 / `node look.mjs doctor`：六项环境自检的**只读**判据。
+ *
+ * 设计约束：
+ *   · 不联网：只跑本地二进制的 -version / --version，不请求任何 API；
+ *   · 不改文件：全程 existsSync / accessSync / statSync / statfsSync / readCred，没有一次写入；
+ *   · 不写缓存：不调 initCachePath()，缓存根只用 previewCacheDir() 纯算路径；
+ *     入口把 doctor 留在 CACHE_COMMANDS 之外，退出钩子也就不会落 runs.jsonl。
+ *
+ * 为什么二进制探测要由入口注入 probe(bin, args)：
+ *   lib 本身不自带子进程执行器（那是 lib/exec.mjs 搬家后的职责，见 C227）。
+ *   注入还有第二个用处——判据可以对每一项单独把 probe 打坏，验「这一项真的在探测」，
+ *   而不是拿一张硬编码的 ✓ 表骗人。probe 必须同步返回布尔，抛异常按「跑不通」处理。
+ *
+ * 路径一律不进 detail：自检输出会被贴进工单/日志，本机绝对路径不该跟着出门。
+ * 每项 fix 只给一条能直接复制的命令；POSIX 与 Windows 分叉写在 detail 里。
+ */
+import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync, statfsSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { resolveDepsDir, depsLockFile } from './plugin-paths.mjs'
+import { depsLockVerdict } from './deps-lock.mjs'
+import { isWin } from './platform.mjs'
+import { credPaths, readCred, runtimeCredPick } from './cred.mjs'
+import { previewCacheDir } from './cache-path.mjs'
+import { inspectModelHomes, MODEL_MIN_BYTES } from './model-integrity.mjs'
+
+export const DOCTOR_IDS = ['ffmpeg', 'ffprobe', 'asr', 'credential', 'cache', 'deps', 'model']
+
+const FIX = {
+  ffmpeg: 'node scripts/fetch-deps.mjs ffmpeg',
+  ffprobe: 'node scripts/fetch-deps.mjs ffmpeg',
+  asr: 'node scripts/fetch-deps.mjs asr',
+  credential: 'node look.mjs login',
+  cache: 'BILI_WATCH_CACHE=<可写目录> node look.mjs doctor',
+  deps: 'node scripts/fetch-deps.mjs lockcheck',
+}
+const MODEL_FIX = 'node scripts/fetch-deps.mjs model --force'
+
+const item = (id, ok, detail, fix = FIX[id]) => ({ id, ok: Boolean(ok), detail: String(detail), fix: String(fix) })
+
+/** 按候选顺序试 -version，第一个跑通的就是这次会用的那份。probe 抛异常 = 这份不可用。 */
+function probeFirst(cands, probe) {
+  for (const c of cands) {
+    if (!c || typeof c !== 'string') continue
+    try { if (probe(c, ['-version'])) return c } catch { /* 换下一个候选 */ }
+  }
+  return ''
+}
+
+function firstExisting(cands) {
+  return cands.find((p) => p && existsSync(p)) || ''
+}
+
+/** 凭证写入距今天数（updatedAt 优先，其次文件 mtime），只用于展示，不参与凭证有效性判定。 */
+function ageDaysOf(path, value) {
+  const t = value?.updatedAt || statSync(path).mtime.toISOString()
+  const ms = new Date(t).getTime()
+  return Number.isFinite(ms) ? Math.max(0, Math.floor((Date.now() - ms) / 86400000)) : null
+}
+
+const mb = (n) => `${(n / 1024 / 1024).toFixed(0)} MB`
+
+/** 纯算目录字节数（只读递归，不建目录不联网）；读不出来按 0 计。 */
+function dirBytes(dir) {
+  let bytes = 0
+  const walk = (d) => {
+    let list
+    try { list = readdirSync(d, { withFileTypes: true }) } catch { return }
+    for (const e of list) {
+      const p = join(d, e.name)
+      if (e.isDirectory()) walk(p)
+      else { try { bytes += statSync(p).size } catch {} }
+    }
+  }
+  walk(dir)
+  return bytes
+}
+
+/** .venv-asr 的 site-packages 里有没有 nvidia 运行库目录；Windows / POSIX 两种布局都探。 */
+function venvNvidiaPresent(venvRoot) {
+  if (existsSync(join(venvRoot, 'Lib', 'site-packages', 'nvidia'))) return true
+  const libDir = join(venvRoot, 'lib')
+  let entries = []
+  try { entries = readdirSync(libDir, { withFileTypes: true }) } catch { return false }
+  return entries.some((e) => e.isDirectory() && existsSync(join(libDir, e.name, 'site-packages', 'nvidia')))
+}
+
+const LINE_DECODER = new TextDecoder('utf8', { fatal: false })
+/** 按 UTF-8 字节安全截断：超 maxBytes 先回退到完整字符边界，不切半个汉字；省略号占 3 字节，预算里先留出来。 */
+function truncateLine(line, maxBytes = 200) {
+  const bytes = new TextEncoder().encode(line)
+  if (bytes.length <= maxBytes) return line
+  const ellipsisBytes = new TextEncoder().encode('…')
+  let cut = maxBytes - ellipsisBytes.length
+  while (cut > 0 && (bytes[cut] & 0xC0) === 0x80) cut--
+  return LINE_DECODER.decode(bytes.subarray(0, cut)) + '…'
+}
+
+/**
+ * @param {{env?: object, pluginRoot?: string, home?: string, cfg?: object, probe: (bin:string,args:string[])=>boolean}} ctx
+ * @returns {{ok: boolean, items: Array<{id:string,ok:boolean,detail:string,fix:string}>, available: number, total: number}}
+ */
+export function doctorReport(ctx = {}) {
+  const env = ctx.env || process.env
+  const probe = ctx.probe
+  if (typeof probe !== 'function') throw new Error('doctorReport 需要 probe(bin, args)：lib 不自带执行器')
+  const pluginRoot = ctx.pluginRoot || process.cwd()
+  const home = ctx.home || homedir()
+  const cfg = ctx.cfg || {}
+  const now = Number(ctx.now) || Date.now()
+
+  // 三个路径入口全用「纯算、不建目录」的形态；resolveDepsDir 的 mkdirPref 默认 false。
+  const deps = resolveDepsDir({ pluginRoot, env, home })
+  const proj = env.BILI_WATCH_PROJ || cfg.proj || deps
+  const items = []
+
+  // ① ffmpeg：候选顺序与运行时 findFfmpeg(FFMPEG_CAND) 同源 —— 环境变量 → deps-config.json → PATH。
+  //    刻意不额外塞 deps/ffmpeg.exe：那样自检会报「可用」，而运行时回落链根本不看它，等于说谎。
+  const ffmpegArg = env.BILI_WATCH_FFMPEG || cfg.ffmpeg || ''
+  const ffmpegBin = probeFirst([ffmpegArg, 'ffmpeg'], probe)
+  const ffmpegFrom = ffmpegBin && ffmpegBin !== 'ffmpeg'
+    ? (env.BILI_WATCH_FFMPEG ? 'BILI_WATCH_FFMPEG 指定的那份' : 'deps-config.json 里配置的那份')
+    : 'PATH 里的 ffmpeg'
+  items.push(item('ffmpeg', Boolean(ffmpegBin), ffmpegBin
+    ? `找到可用二进制（${ffmpegFrom}，-version 跑通）`
+    : '找不到可用 ffmpeg：环境变量 / deps-config.json / PATH 三个候选都没跑通 -version'))
+
+  // ② ffprobe：显式 BILI_WATCH_FFPROBE 只认这一份（不回落 —— 用户点名的那份跑不通，
+  //    拿别处的 ffprobe 报 ✓ 等于把配置错误藏起来）；没指定才按兄弟 / deps / PATH 找。
+  const exeExt = ffmpegBin && basename(ffmpegBin).toLowerCase().endsWith('.exe') ? '.exe' : ''
+  const sibling = ffmpegBin && ffmpegBin !== 'ffmpeg' ? join(dirname(ffmpegBin), 'ffprobe' + exeExt) : ''
+  const explicitProbe = env.BILI_WATCH_FFPROBE || ''
+  const ffprobeBin = explicitProbe
+    ? probeFirst([explicitProbe], probe)
+    : probeFirst([sibling, join(deps, 'ffprobe.exe'), join(deps, 'ffprobe'), 'ffprobe'], probe)
+  items.push(item('ffprobe', Boolean(ffprobeBin), ffprobeBin
+    ? '找到可用二进制（ffprobe -version 跑通）'
+    : explicitProbe
+      ? 'BILI_WATCH_FFPROBE 指定的那份跑不通 -version（显式指定不回落到别处）'
+      : '找不到可用 ffprobe：ffmpeg 同目录 / deps / PATH 都没跑通 -version'))
+
+  // ③ ASR：python 解释器能跑 + _bili-asr.py 在 + 模型完整且体积达标，三件缺一即 ✗。
+  //    平台差异不靠运行时平台常量猜，两种目录形态都探，取第一个存在的。
+  const asrPy = firstExisting([
+    join(deps, '.venv-asr', 'Scripts', 'python.exe'), join(deps, '.venv-asr', 'bin', 'python'),
+    join(proj, '.venv-asr', 'Scripts', 'python.exe'), join(proj, '.venv-asr', 'bin', 'python'),
+  ])
+  const asrScript = firstExisting([join(deps, '_bili-asr.py'), join(proj, '_bili-asr.py')])
+  let pyOk = false
+  if (asrPy) { try { pyOk = Boolean(probe(asrPy, ['--version'])) } catch { pyOk = false } }
+  const model = inspectModelHomes([join(deps, '.hf-home'), join(proj, '.hf-home')])
+  const modelOk = model.state === 'complete' && model.bytes >= MODEL_MIN_BYTES
+  const asrOk = pyOk && Boolean(asrScript) && modelOk
+  const asrDetail = [
+    `python ${pyOk ? '能跑' : '跑不起来或没装'}`,
+    `_bili-asr.py ${asrScript ? '在' : '不在'}`,
+    `模型 ${model.state === 'complete' ? `${mb(model.bytes)} ≥ ${mb(MODEL_MIN_BYTES)} 下限` : `不完整（${model.state}${model.reason ? '：' + model.reason : ''}）`}`,
+  ].join(' / ')
+  // 模型缺件与开发环境缺件是两种修法，按最具体的那一件给 fix。
+  items.push(item('asr', asrOk, asrDetail,
+    asrScript && pyOk && !modelOk ? MODEL_FIX : FIX.asr))
+
+  // ④ B 站凭证：credPaths() 实际返回 shared / legacy 两处（不是三处，按真实接口核），
+  //    第三处是环境直给 SESSDATA —— 只作展示，不参与判定（运行时不读它，不能算「已登录」）。
+  //
+  // 0.4.21（A）：ok 只反映「运行时实际会读的那份凭证能不能读、四字段齐不齐」，年龄不再参与。
+  //   · 以前遍历两处、任一「齐字段且没过 30 天」就判绿，两个错：
+  //     1)「shared 残缺 + legacy 完整」被判绿，可运行时因为 shared 存在（残缺）只用 shared，
+  //        实际匿名——判据和运行时用了两份口径，这就是典型现场；
+  //     2) 一份 31 天前写、四字段齐、login --check 实测有效的凭证被判红，
+  //        detail 还写「凭证不可用或已过 30 天」，和「四字段齐」自相矛盾。
+  //   · 现在用 runtimeCredPick 判 ok，与 adoptLegacyCred 同一套选份规则、纯只读不迁移。
+  //   · 年龄退化成纯展示（「上次写入 N 天前」），不再进 ok；是否仍有效只能真发一次请求确认。
+  const cp = credPaths(deps)
+  const pick = runtimeCredPick(cp)
+  const credOk = pick.ok === true
+  const credNotes = []
+  for (const [label, path] of [['shared', cp.shared], ['legacy', cp.legacy]]) {
+    const r = readCred(path)
+    if (!r.ok) { credNotes.push(`${label}=${r.why}`); continue }
+    let age = null
+    try { age = ageDaysOf(path, r.value) } catch { age = null }
+    credNotes.push(`${label}=四字段齐${age == null ? '' : `（上次写入 ${age} 天前）`}`)
+  }
+  if (env.SESSDATA) credNotes.push('env.SESSDATA=已设（仅提示，运行时不读）')
+  // 0.4.21（2119 收口）：只陈述实际读到的那份文件，不宣称「已迁移」。
+  //   runtimeCredPick 在「shared 缺失 + legacy 完整」时返回 migrated:true、path 指向 shared
+  //   （那是 adoptLegacyCred 迁移后的落点），但 doctor 纯只读、并不写盘——此时实际读的是 legacy。
+  //   migrated 语义留给别的消费者参考，这里只据它还原真实来源。
+  const source = !pick.ok ? (pick.path === cp.legacy ? 'legacy' : 'shared') : (pick.migrated ? 'legacy' : 'shared')
+  const pickedNote = pick.ok
+    ? `读取 ${source}，字段齐全`
+    : `凭证不可读或缺字段（读取 ${source}：${pick.why || 'incomplete'}）`
+  items.push(item('credential', credOk,
+    `${pickedNote}；${credNotes.join(' / ')}；是否仍有效需真发一次请求确认`))
+
+  // ⑤ 缓存目录：不建、不写探针。目录不存在 ≠ 可用（要说清「doctor 不创建」）。
+  const cache = previewCacheDir(env.BILI_WATCH_CACHE || cfg.cache || '')
+  const cacheExists = existsSync(cache)
+  let writable = false
+  let freeBytes = null
+  if (cacheExists) {
+    try { accessSync(cache, constants.W_OK); writable = true } catch { /* 只读或权限不足 */ }
+    try { const s = statfsSync(cache); freeBytes = s.bavail * s.bsize } catch { freeBytes = null }
+  }
+  const freeText = freeBytes == null ? '剩余空间读不出来' : `剩余 ${(freeBytes / 1024 / 1024 / 1024).toFixed(1)} GiB`
+  items.push(item('cache', cacheExists && writable,
+    !cacheExists ? `目录尚不存在（doctor 不创建）：${freeText}` : `${writable ? '可写' : '不可写'}，${freeText}；Windows PowerShell 用 $env:BILI_WATCH_CACHE="<可写目录>"`))
+
+  // ⑥ deps：落点由 resolveDepsDir() 同步决定（同一份判据，不另抄一份）；
+  //    锁三态走 lib/deps-lock.mjs 的共用判据（pid 探活 + 6h TTL 连续判完），
+  //    活锁不算故障；死 pid / 过期 / 损坏都是残留故障，三种措辞必须能分开。
+  const lock = depsLockFile({ env, home })
+  let curLock = null
+  let lockParseOk = true
+  if (existsSync(lock)) {
+    try { curLock = JSON.parse(readFileSync(lock, 'utf8')) } catch { lockParseOk = false }
+  }
+  const verdict = existsSync(lock) ? depsLockVerdict(lockParseOk ? curLock : null, { now }) : null
+  let lockDetail
+  let lockBad = false
+  if (!verdict) {
+    lockDetail = '无 .fetch-deps.lock'
+  } else if (verdict.state === 'live') {
+    const since = Number.isFinite(curLock.startedAt) ? new Date(curLock.startedAt).toLocaleString() : '未知时间'
+    lockDetail = `有正在下载的锁（pid=${curLock.pid}，开始于 ${since}）`
+  } else if (verdict.state === 'corrupt') {
+    lockDetail = '锁文件损坏（读不出来或没有合法 pid）'
+    lockBad = true
+  } else if (verdict.why === 'dead-pid') {
+    const pidText = curLock && Number.isInteger(curLock.pid) && curLock.pid > 0 ? curLock.pid : '?'
+    lockDetail = `残留锁（持有进程 ${pidText} 已不在）`
+    lockBad = true
+  } else {
+    lockDetail = '残留锁（超过 6 小时上限）'
+    lockBad = true
+  }
+  // uv 缓存：路径纯算（env.UV_CACHE_DIR → Windows %LOCALAPPDATA%\uv\cache → POSIX ~/.cache/uv），
+  //   不起 uv 子进程；缓存大小只说明「下过」，不等于装进 venv，两个数分开报。
+  const uvCacheDir = env.UV_CACHE_DIR
+    || (isWin() ? join(env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'uv', 'cache') : join(homedir(), '.cache', 'uv'))
+  const uvOrigin = env.UV_CACHE_DIR ? 'UV_CACHE_DIR 指定' : (isWin() ? '默认 %LOCALAPPDATA%\\uv\\cache' : '默认 ~/.cache/uv')
+  const uvDetail = existsSync(uvCacheDir)
+    ? `uv 缓存（${uvOrigin}）：${mb(dirBytes(uvCacheDir))}（缓存有内容不等于装进 venv；路径按环境变量或默认位置纯算，未调用 uv 探测）`
+    : `uv 缓存目录不存在（${uvOrigin}；路径纯算，未调用 uv 探测）`
+
+  // venv 侧：nvidia 目录在不在 .venv-asr 的 site-packages（与缓存侧分开，避免「白下了」被遮住）。
+  const nvidiaPresent = venvNvidiaPresent(join(deps, '.venv-asr')) || venvNvidiaPresent(join(proj, '.venv-asr'))
+  const nvidiaDetail = `venv nvidia 目录 ${nvidiaPresent ? '在' : '不在'}（.venv-asr site-packages）`
+
+  // 下载日志末行：路径与 scripts/fetch-deps.mjs 的 OUT_LOG_FILE 同口径（join(DEPS, 'download.out.log')）。
+  //   文件不存在说「不存在」，不许说「为空」；末行按字节安全截断，不切半个汉字。
+  const outLog = join(deps, 'download.out.log')
+  let logDetail
+  if (!existsSync(outLog)) {
+    logDetail = '下载日志不存在'
+  } else {
+    let raw = null
+    try { raw = readFileSync(outLog) } catch { logDetail = '下载日志读不出来' }
+    if (raw != null) {
+      const lines = raw.toString('utf8').split(/\r?\n/).filter((l) => l.trim() !== '')
+      logDetail = lines.length === 0 ? '下载日志为空' : `下载日志末行：「${truncateLine(lines[lines.length - 1])}」`
+    }
+  }
+
+  const depsOk = existsSync(deps) && !lockBad
+  items.push(item('deps', depsOk,
+    [
+      `${existsSync(deps) ? 'deps 目录在' : 'deps 目录不存在'}；${lockDetail}`,
+      uvDetail,
+      nvidiaDetail,
+      logDetail,
+    ].join('；')))
+
+  // ⑦ model：单列一项，让「装了一半」不被 asr 那项的 python 探针掩盖。
+  //   判据与作为 asr 前置的那次 inspectModelHomes 同源；五态里只有 complete 且体积达标才算绿。
+  const modelDetail = model.state === 'complete'
+    ? `模型完整：${mb(model.bytes)} ≥ ${mb(MODEL_MIN_BYTES)} 下限`
+    : `模型不完整（${model.state}${model.reason ? '：' + model.reason : ''}${model.missing?.length ? '，缺 ' + model.missing.join(' / ') : ''}）`
+  items.push(item('model', modelOk, modelDetail, MODEL_FIX))
+
+  const available = items.filter((i) => i.ok).length
+  return { ok: available === items.length, available, total: items.length, items }
+}
+
+/** 人读输出：每项一行结论 + 一行修复命令，最后给合计。纯函数，判据可以直接比。 */
+export function doctorProse(report) {
+  const lines = []
+  for (const it of report.items) {
+    lines.push(`${it.ok ? '✓' : '✗'} ${it.id}：${it.detail}`)
+    lines.push(`    修复：${it.fix}`)
+  }
+  lines.push(`合计 ${report.available}/${report.total} 项环境检查通过（doctor 不联网 / 不改文件 / 不写缓存）；各命令按需使用依赖，某项缺不代表所有命令都不可用`)
+  return lines
+}

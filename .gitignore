@@ -1,0 +1,6 @@
+/runtime/bin/ffmpeg.exe
+/runtime/bin/ffprobe.exe
+/runtime/.venv/
+/runtime/.tools/
+/runtime/.setup-*/
+__pycache__/

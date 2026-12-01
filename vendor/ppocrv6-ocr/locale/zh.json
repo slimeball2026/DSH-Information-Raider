@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PP-OCRv6 本地 OCR",
+    "description": "新增 ocr_image 与 ocr_video_subtitles 两个工具：用本地 PP-OCRv6 ONNX 模型（检测 + 识别）从图片和视频烧录字幕中提取文字，完全离线。模型按 DSH_PPOCRV6_MODELS → 插件内 models.path → ShareX 安装目录 的顺序查找；批量与 det-limit 参数对照表见 ocr_batch.py（用法见 ENTRYPOINT.md）。",
+    "detail": "docs/DETAIL.md"
+  }
+}

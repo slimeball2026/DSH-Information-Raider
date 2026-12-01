@@ -1,0 +1,31 @@
+{
+  "name": "@local/ppocrv6-ocr",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Local PP-OCRv6 ONNX OCR for the agent: image OCR, burned-in video subtitles, batch runner and det-limit sweep. Models live in an external directory (DSH_PPOCRV6_MODELS / models.path / ShareX), not inside this package - see ENTRYPOINT.md.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "ENTRYPOINT.md",
+    "models.path",
+    "ocr_cli.py",
+    "ocr_engine.py",
+    "ocr_batch.py",
+    "ocr_video_subs.py",
+    "locale/*.json",
+    "docs",
+    "tests",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

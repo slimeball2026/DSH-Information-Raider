@@ -1,0 +1,16 @@
+{
+  "name": "@local/information-raider",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Turn videos and related materials into actionable guides in DeepSeek Harness.",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png"
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "engines": { "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "files": ["install.cmd", "index.js", "media.mjs", "worker.py", "cordis.patch.yml", "locale", "icon.png", "skills", "vendor", "runtime/bin/build-ffmpeg.sh", "runtime/models", "runtime/setup-runtime.ps1", "runtime/requirements.txt", "THIRD_PARTY_NOTICES.md", "COPY-MANIFEST.json", "README.md"]
+}

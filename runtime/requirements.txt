@@ -1,0 +1,6 @@
+numpy==2.5.5
+onnxruntime==1.32.0
+opencv-python==5.1.0.95
+Pillow==13.0.0
+PyYAML==6.0.4
+yt-dlp[default]==2026.10.26

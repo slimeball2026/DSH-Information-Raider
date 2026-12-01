@@ -1,5 +1,5 @@
 # 信息掠夺者 · Information Raider
-掠夺网络世界除了声音之外的一切信息。
+本插件由slimeball与Deepseek v4.1flash和GPT 6.2sol共同开发。
 ## 上游仓库
 - https://github.com/SAOS-3624/dsh-video-storyboard
 - https://github.com/Sacredbluedragon/dsh-bili-watch

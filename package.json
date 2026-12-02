@@ -1,10 +1,10 @@
 {
   "name": "@local/information-raider",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Turn videos and related materials into actionable guides in DeepSeek Harness.",
+  "description": "Turn media and related materials into actionable guides in DeepSeek Harness, with optional external speech transcription.",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",

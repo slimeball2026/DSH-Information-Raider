@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Information raider",
-    "description": "Turn captions, screen recordings, screenshots, and attachments into practical guides. Use /information-raider with your materials and the reader's goal."
+    "description": "Turn captions, screen recordings, screenshots, and attachments into practical guides. Use /information-raider with your materials and the reader's goal. Supports optional external speech transcription for local audio and video."
   }
 }

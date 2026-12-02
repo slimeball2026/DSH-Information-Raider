@@ -220,6 +220,17 @@ export async function inspectMaterial(ctx, options, exec) {
     return { status: value.lines.length ? 'ok' : 'missing', source, totalLines: value.lines.length,
       lines: value.lines.slice(0, options.limit ?? 80) };
   }
+  if (operation === 'transcribe') {
+    const start = options.start ?? 0;
+    const end = options.end ?? Math.min(start + 45, 86400);
+    bounded(end, start + 0.01, start + 45, 'end');
+    if (options.language !== undefined && !/^[A-Za-z0-9-]{1,24}$/u.test(options.language)) {
+      throw new Error('请输入单个 ASR 语言代码，例如 zh 或 en。');
+    }
+    const value = await runWorker(ctx, paths, { operation, source: file, start, end, language: options.language });
+    const { segments, ...metadata } = value;
+    return cuesResult({ source, ...metadata }, segments, options, 'asr');
+  }
   if (!localVideo.test(file)) throw new Error('请提供本地视频文件，例如 MP4 或 MKV。');
   const request = { operation, source: file, start: options.start ?? 0 };
   if (options.end !== undefined) request.end = options.end;

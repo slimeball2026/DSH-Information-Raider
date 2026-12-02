@@ -1,9 +1,16 @@
 """File and media operations for the Information Raider DSH tool."""
+import io
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import wave
 
 from PIL import Image, ImageDraw
 
@@ -126,6 +133,122 @@ def remote_media(request, output, captions):
     return {'status': 'ok', 'path': str(candidates[0]), 'title': info.get('title')}
 
 
+class NoAsrRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def asr_config():
+    config_path = Path(os.environ.get('DSH_HOME') or Path.home() / '.dsh') / 'asr.json'
+    try:
+        config = json.loads(config_path.read_text(encoding='utf-8-sig'))
+        if not isinstance(config, dict):
+            raise ValueError()
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError):
+        raise ValueError('无法读取 ASR 配置 asr.json。') from None
+
+    def setting(env, field):
+        value = os.environ.get(env) or config.get(field, '')
+        if not isinstance(value, str):
+            raise ValueError(f'ASR 配置 {field} 必须是字符串。')
+        return value.strip()
+
+    base = setting('DSH_ASR_BASE_URL', 'baseUrl').rstrip('/')
+    model = setting('DSH_ASR_MODEL', 'model')
+    if not base or not model:
+        raise ValueError('请先配置外部 ASR 的 baseUrl 和 model。')
+    try:
+        url = urllib.parse.urlsplit(base)
+        loopback = url.hostname in ('localhost', '127.0.0.1', '::1')
+        valid = (url.hostname and not url.username and not url.password and not url.query
+                 and not url.fragment and (url.scheme == 'https' or (url.scheme == 'http' and loopback)))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError('ASR 地址应使用本机 HTTP 或 HTTPS，并且不含凭证、查询参数或片段。')
+    return base, model, setting('DSH_ASR_LANG', 'language'), setting('DSH_ASR_KEY', 'key'), loopback
+
+
+def request_asr(config, audio, language):
+    base, model, default_language, key, loopback = config
+    boundary = uuid.uuid4().hex
+    marker = f'--{boundary}\r\n'.encode()
+    fields = {'model': model, 'language': language or default_language}
+    parts = [marker + f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+             for name, value in fields.items() if value]
+    parts.extend([marker + b'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+                  b'Content-Type: audio/wav\r\n\r\n', audio, f'\r\n--{boundary}--\r\n'.encode()])
+    headers = {'Content-Type': f'multipart/form-data; boundary={boundary}', 'Accept': 'application/json'}
+    if key:
+        headers['Authorization'] = f'Bearer {key}'
+    request = urllib.request.Request(base + '/audio/transcriptions', b''.join(parts), headers)
+    opener = urllib.request.build_opener(NoAsrRedirect(), *([urllib.request.ProxyHandler({})] if loopback else []))
+    limit = 1024 * 1024
+    try:
+        with opener.open(request, timeout=120) as response:
+            raw = response.read(limit + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise RuntimeError(f'ASR 服务返回 HTTP {error.code}。') from None
+    except (OSError, ValueError):
+        raise RuntimeError('ASR 服务请求失败或超时，请检查服务和连接。') from None
+    if len(raw) > limit:
+        raise ValueError('ASR 响应超出长度上限。')
+    try:
+        result = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError('ASR 服务未返回有效 JSON。') from None
+    if not isinstance(result, dict) or not (isinstance(result.get('text'), str) or isinstance(result.get('segments'), list)):
+        raise ValueError('ASR 响应缺少转写文本或分段。')
+    return result
+
+
+def transcribe(source, request):
+    start, requested_end = request['start'], request['end']
+    window = {'from': start, 'to': requested_end}
+    streams = json.loads(run([FFPROBE, '-v', 'error', *VIDEO_PROTOCOL, '-select_streams', 'a:0',
+                              '-show_entries', 'stream=index', '-of', 'json', source], timeout=30))
+    if not streams.get('streams'):
+        return {'status': 'no_audio', 'requestedWindow': window, 'window': None, 'text': '', 'segments': []}
+    config = asr_config()
+    pcm = run([FFMPEG, '-nostdin', '-v', 'error', *VIDEO_PROTOCOL, '-ss', start, '-i', source,
+               '-t', requested_end - start, '-map', '0:a:0', '-vn', '-sn', '-dn', '-ac', 1, '-ar', 16000,
+               '-f', 's16le', 'pipe:1'], timeout=45)
+    if not pcm:
+        raise ValueError('指定区间未解出音频，请核对素材时长和起点。')
+    duration = len(pcm) / 32000
+    audio = io.BytesIO()
+    with wave.open(audio, 'wb') as wav:
+        wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        wav.writeframes(pcm)
+    result = request_asr(config, audio.getvalue(), request.get('language'))
+    text = result['text'].strip() if isinstance(result.get('text'), str) else ''
+    segments = []
+    rows = result.get('segments')
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not isinstance(row.get('text'), str):
+            continue
+        left, right, line = row.get('start'), row.get('end'), row['text'].strip()
+        if (line and type(left) in (int, float) and type(right) in (int, float)
+                and 0 <= left < min(right, duration) and right <= duration + 0.05):
+            segments.append({'from': start + left, 'to': start + min(right, duration), 'text': line})
+    segments.sort(key=lambda cue: cue['from'])
+    text = text or '\n'.join(cue['text'] for cue in segments)
+    if not text and (not isinstance(result.get('text'), str) or rows):
+        if rows != []:
+            raise ValueError('ASR 响应缺少可用的文本或时间分段。')
+    end = start + duration
+    precision = 'segment' if segments else 'window' if text else None
+    if text and not segments:
+        segments.append({'from': start, 'to': end, 'text': text})
+    model = result.get('model')
+    return {'status': 'ok' if text else 'missing', 'requestedWindow': window, 'window': {'from': start, 'to': end},
+            'model': model if isinstance(model, str) and model else config[1],
+            'timestampPrecision': precision, 'text': text, 'segments': segments}
+
+
 def handle(request):
     operation = request['operation']
     source = request['source']
@@ -139,6 +262,8 @@ def handle(request):
 
     if not FFMPEG.is_file() or not FFPROBE.is_file():
         raise RuntimeError('缺少 FFmpeg 或 FFprobe。请双击插件目录下的 install.cmd。')
+    if operation == 'transcribe':
+        return transcribe(source, request)
     duration, streams = probe(source)
     if operation == 'embedded_subtitles':
         count = sum(stream['codec_type'] == 'subtitle' for stream in streams)

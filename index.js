@@ -6,17 +6,17 @@ export const inject = ['skills', 'tools', 'fs', 'workingDirectory', 'sandboxPoli
 
 const tool = {
   name: 'information_raider_read',
-  description: 'Read captions, transcript files, screen recordings, screenshots and text attachments for a guide. Returns text, timeline locations or workspace image paths. Media operations use existing captions and visible pixels only.',
+  description: 'Read captions, transcript files, screen recordings, screenshots and text attachments for a guide. Returns text, timeline locations or workspace image paths. Use transcribe for speech in local audio or video via a configured external ASR service.',
   parameters: {
     type: 'object', additionalProperties: false, required: ['operation', 'source'],
     properties: {
-      operation: { type: 'string', enum: ['platform_subtitles', 'video_copy', 'subtitle_file', 'embedded_subtitles', 'burned_subtitles', 'image_ocr', 'storyboard', 'frames', 'document'] },
+      operation: { type: 'string', enum: ['platform_subtitles', 'video_copy', 'subtitle_file', 'embedded_subtitles', 'burned_subtitles', 'image_ocr', 'storyboard', 'frames', 'document', 'transcribe'] },
       source: { type: 'string', description: 'Workspace file path. Use a Bilibili or YouTube video link for platform_subtitles or video_copy.' },
       part: { type: 'integer', description: 'Bilibili page number. Defaults to the URL parameter or 1.' },
-      language: { type: 'string', description: 'One YouTube caption language code, default en.' },
+      language: { type: 'string', description: 'YouTube caption language (default en) or ASR language (default provider detection unless configured).' },
       track: { type: 'integer', description: 'Zero-based embedded text subtitle track, default 0.' },
       start: { type: 'number', description: 'Start time in seconds for captions, storyboard or burned subtitles, default 0.' },
-      end: { type: 'number', description: 'Exclusive end time in seconds. Storyboard and burned subtitles default to start plus 60s. OCR accepts up to 120s per call.' },
+      end: { type: 'number', description: 'Exclusive end time in seconds. Transcribe defaults to start plus 45s and accepts windows up to 45s. Storyboard and burned subtitles default to start plus 60s. OCR accepts up to 120s per call.' },
       interval: { type: 'number', description: 'Burned subtitle sampling interval in seconds, default 0.5.' },
       bandTop: { type: 'integer', description: 'Subtitle band top in native video pixels. Provide with bandHeight.' },
       bandHeight: { type: 'integer', description: 'Subtitle band height in native video pixels. Provide with bandTop.' },

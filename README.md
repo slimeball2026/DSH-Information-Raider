@@ -8,6 +8,10 @@
 
 信息掠夺者是 DeepSeek Harness（DSH）的聚合型 Host 插件。它把dsh-video-storyboard，dsh-bili-watch和PP-OCR-v6聚合在一个插件内，使AGENT能够把视频教程、录屏、字幕、截图和配套资料整理成可跟做的操作指南、学习笔记、查阅文档或选型材料。你可以告诉它读者是谁、要完成什么，以及哪些步骤需要截图或时间码。
 
+## 0.2.0 版本更新
+
+新增本地音频和视频的外部语音转写。用户要求转写，或已有字幕无法覆盖所需口述时，Agent 可调用 `transcribe`。插件使用用户配置的外部 ASR 服务，发布包包含转写接口和工作流技能。已通过 AudioCpp 实测 Qwen3-ASR-0.6B GGUF 普通话转写。配置方法和调用示例见[外部语音转写](#外部语音转写)。
+
 ## 安装
 
 当前运行包面向 Windows x64，曾在 DSH 0.2.2-rc.5 上验证。插件声明的 DSH 版本范围为 ">=0.2.2-rc.5 <0.3.0"，其他版本和平台的兼容性待验证。
@@ -53,12 +57,25 @@ bash runtime/bin/build-ffmpeg.sh
 | --- | --- |
 | B 站、YouTube 视频 | 可访问的已有字幕和时间码。需要画面时，可从可访问的视频取得本地视频轨 |
 | SRT、VTT、带时间码的 JSON | 字幕文本和时间码 |
-| 本地视频 | 内嵌软字幕、烧录字幕 OCR、故事板和指定秒数的截图 |
+| 本地视频 | 内嵌软字幕、烧录字幕 OCR、故事板、截图和外部 ASR 转写 |
+| 本地音频 | 外部 ASR 转写 |
 | 截图 | 可见文字的 OCR 结果 |
 | UTF-8 文本、Markdown | 按行读取并分页 |
 | PDF、Office 文件、网页 | 由技能调用当前 DSH 会话可用的宿主工具读取 |
 
-插件处理已有字幕和可见画面，音频转写不在当前流程内。烧录字幕的时间由画面采样估算。故事板和烧录字幕默认处理从起点开始的 60 秒，长视频可指定时段分批处理。在线字幕不可用时，可以提供已有的 SRT 或 VTT 文件继续处理。
+已有字幕可直接读取。需要口述内容时，Agent 可以调用外部 ASR。烧录字幕的时间由画面采样估算。故事板和烧录字幕默认处理从起点开始的 60 秒，长视频可指定时段分批处理。在线字幕不可用时，可以提供已有的 SRT 或 VTT 文件继续处理。
+
+### 外部语音转写
+
+在 DSH 宿主的 ASR 配置中设置 `baseUrl` 和服务注册的 `model`。例如，AudioCpp 本地服务加载 Qwen3-ASR 后，可将以下内容写入该配置文件。模型 ID 以服务的 `GET /v1/models` 返回值为准。
+
+```json
+{"baseUrl":"http://127.0.0.1:8080/v1","model":"qwen3-asr","language":"zh"}
+```
+
+配置文件是 `$DSH_HOME/asr.json`，未设置 `DSH_HOME` 时使用用户目录下的 `.dsh/asr.json`。宿主环境变量 `DSH_ASR_BASE_URL`、`DSH_ASR_MODEL`、`DSH_ASR_LANG`、`DSH_ASR_KEY` 优先于对应文件字段 `baseUrl`、`model`、`language`、`key`。语言可省略，由服务检测。需要认证时设置 Key。插件使用本机 HTTP 或 HTTPS，将所选区间的 16 kHz 单声道 WAV 发送至配置地址下的 `/audio/transcriptions`。模型和运行器由用户提供。
+
+Agent 可调用 `information_raider_read`，例如传入 `{"operation":"transcribe","source":"录屏.mp4","start":15,"end":45,"language":"zh"}`。路径必须位于当前工作区。每次最多处理 45 秒，长素材用连续窗口分段。返回 `text`、源文件时间轴上的 `cues` 和实际处理范围 `window`。时间精度为 `segment` 时使用服务给出的分段时间，为 `window` 时只定位到整段请求范围。`missing` 表示服务返回空转写，`no_audio` 表示素材没有音轨。
 
 ### 在线字幕授权
 
